@@ -1,51 +1,147 @@
 package com.jcc.bot
 
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import kotlin.math.abs
 
 class FloatingControlService : Service() {
 
+    companion object {
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_DATA_INTENT = "data_intent"
+        private const val CHANNEL_ID = "jcc_bot_channel"
+        private const val NOTIF_ID = 1001
+    }
+
     private lateinit var windowManager: WindowManager
     private lateinit var panelView: LinearLayout
-    private lateinit var params: WindowManager.LayoutParams
+    private lateinit var panelParams: WindowManager.LayoutParams
+    private var debugOverlayView: DebugOverlayView? = null
+
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val botEngine = BotEngine()
+    private var captureManager: ScreenCaptureManager? = null
+    private var botJob: Job? = null
 
     private var selectedLineup: LineupPreset = S19Config.lineups.first()
     private var isRunning = false
     private var isCollapsed = false
-    private var botJob: Job? = null
+
+    private var autoLootOrbs = true
+    private var autoPickAugment = true
+    private var autoBuyShop = true
+    private var autoRollShop = false
+    private var showDebugOverlay = false
+
+    private lateinit var titleText: TextView
+    private lateinit var logText: TextView
+    private lateinit var toggleBtn: Button
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        buildFloatingPanel()
+    }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundCompat()
+
+        if (captureManager == null && intent != null) {
+            val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(EXTRA_DATA_INTENT, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(EXTRA_DATA_INTENT)
+            }
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                initProjection(resultCode, data)
+            } else {
+                logText.text = "状态: 缺少录屏权限，请从主页启动"
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "JCC 托管录屏服务", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("JCC Tablet Bot 运行中")
+            .setContentText("正在为 S19 棱彩音乐盛典提供视觉识别支持")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun initProjection(resultCode: Int, data: Intent) {
+        val pm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = pm.getMediaProjection(resultCode, data)
+        val size = TabletRoi.getRealScreenSize(windowManager)
+        val realW = maxOf(size.x, size.y)
+        val realH = minOf(size.x, size.y)
+        val dpi = resources.displayMetrics.densityDpi
+
+        captureManager = ScreenCaptureManager(projection, realW, realH, dpi) {
+            serviceScope.launch {
+                stopBotLoop()
+                logText.text = "状态: 系统已回收录屏权限，请重新启动"
+            }
+        }.apply { start() }
+
+        logText.text = "就绪(${realW}x${realH}) · 等待开始"
+    }
+
+    private fun buildFloatingPanel() {
         panelView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20, 16, 20, 16)
-            setBackgroundColor(0xCC1E1E2E.toInt())
+            setPadding(18, 14, 18, 14)
+            setBackgroundColor(0xD91A1B26.toInt())
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        val statusText = TextView(this).apply {
+        titleText = TextView(this).apply {
             text = "≡ ${selectedLineup.name}"
+            textSize = 13f
             setTextColor(0xFFFFFFFF.toInt())
-            setPadding(0, 8, 16, 8)
+            setPadding(4, 8, 16, 8)
         }
 
         val collapseBtn = Button(this).apply {
@@ -53,39 +149,78 @@ class FloatingControlService : Service() {
             textSize = 11f
         }
 
+        headerRow.addView(titleText)
+        headerRow.addView(collapseBtn)
+
+        val bodyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cbOrb = makeCheckBox("捡球", autoLootOrbs) { autoLootOrbs = it }
+        val cbAug = makeCheckBox("海克斯", autoPickAugment) { autoPickAugment = it }
+        val cbBuy = makeCheckBox("拿牌", autoBuyShop) { autoBuyShop = it }
+        row1.addView(cbOrb)
+        row1.addView(cbAug)
+        row1.addView(cbBuy)
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cbRoll = makeCheckBox("${selectedLineup.minInterestGold}金D牌", autoRollShop) { autoRollShop = it }
+        val cbDebug = makeCheckBox("调试框", showDebugOverlay) { checked ->
+            showDebugOverlay = checked
+            toggleDebugOverlay(checked)
+        }
+        row2.addView(cbRoll)
+        row2.addView(cbDebug)
+
         val switchBtn = Button(this).apply {
             text = "切换S19阵容"
+            textSize = 12f
             setOnClickListener {
                 val idx = (S19Config.lineups.indexOf(selectedLineup) + 1) % S19Config.lineups.size
                 selectedLineup = S19Config.lineups[idx]
-                statusText.text = "≡ ${selectedLineup.name}"
+                titleText.text = "≡ ${selectedLineup.name}"
+                cbRoll.text = "${selectedLineup.minInterestGold}金D牌"
             }
         }
 
-        val toggleBtn = Button(this).apply {
+        toggleBtn = Button(this).apply {
             text = "开始托管"
+            textSize = 12f
             setOnClickListener {
-                isRunning = !isRunning
-                text = if (isRunning) "暂停托管" else "开始托管"
-                if (isRunning) startBotLoop() else botJob?.cancel()
+                if (!isRunning) startBotLoop() else stopBotLoop()
+            }
+        }
+
+        logText = TextView(this).apply {
+            text = "阶段:-- | 等待录屏..."
+            textSize = 11f
+            setTextColor(0xFFA9B1D6.toInt())
+            setPadding(4, 6, 4, 2)
+            setOnClickListener {
+                if (AutoActionService.instance == null) {
+                    val i = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(i)
+                }
             }
         }
 
         collapseBtn.setOnClickListener {
             isCollapsed = !isCollapsed
             collapseBtn.text = if (isCollapsed) "展开" else "收起"
-            val vis = if (isCollapsed) View.GONE else View.VISIBLE
-            switchBtn.visibility = vis
-            toggleBtn.visibility = vis
+            bodyContainer.visibility = if (isCollapsed) View.GONE else View.VISIBLE
         }
 
-        headerRow.addView(statusText)
-        headerRow.addView(collapseBtn)
-        panelView.addView(headerRow)
-        panelView.addView(switchBtn)
-        panelView.addView(toggleBtn)
+        bodyContainer.addView(switchBtn)
+        bodyContainer.addView(row1)
+        bodyContainer.addView(row2)
+        bodyContainer.addView(toggleBtn)
+        bodyContainer.addView(logText)
 
-        params = WindowManager.LayoutParams(
+        panelView.addView(headerRow)
+        panelView.addView(bodyContainer)
+
+        panelParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -94,27 +229,44 @@ class FloatingControlService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = 24
-            y = 120
+            y = 110
         }
 
-        // 支持按住标题栏自由拖动悬浮窗
+        attachDragListener(titleText)
+        windowManager.addView(panelView, panelParams)
+    }
+
+    private fun makeCheckBox(label: String, initial: Boolean, onChange: (Boolean) -> Unit): CheckBox {
+        return CheckBox(this).apply {
+            text = label
+            textSize = 11f
+            isChecked = initial
+            setTextColor(0xFFE0E0E0.toInt())
+            setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
+        }
+    }
+
+    private fun attachDragListener(dragHandle: View) {
         var initX = 0
         var initY = 0
         var touchX = 0f
         var touchY = 0f
-        statusText.setOnTouchListener { _, event ->
+        dragHandle.setOnTouchListener { _, event ->
+            val screen = TabletRoi.getRealScreenSize(windowManager)
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initX = params.x
-                    initY = params.y
+                    initX = panelParams.x
+                    initY = panelParams.y
                     touchX = event.rawX
                     touchY = event.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = initX + (event.rawX - touchX).toInt()
-                    params.y = initY + (event.rawY - touchY).toInt()
-                    windowManager.updateViewLayout(panelView, params)
+                    val maxX = (screen.x - panelView.width).coerceAtLeast(0)
+                    val maxY = (screen.y - panelView.height).coerceAtLeast(0)
+                    panelParams.x = (initX + (event.rawX - touchX).toInt()).coerceIn(0, maxX)
+                    panelParams.y = (initY + (event.rawY - touchY).toInt()).coerceIn(0, maxY)
+                    windowManager.updateViewLayout(panelView, panelParams)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -123,38 +275,86 @@ class FloatingControlService : Service() {
                 else -> false
             }
         }
+    }
 
-        windowManager.addView(panelView, params)
+    private fun toggleDebugOverlay(enable: Boolean) {
+        if (enable && debugOverlayView == null) {
+            val view = DebugOverlayView(this)
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            windowManager.addView(view, lp)
+            debugOverlayView = view
+        } else if (!enable && debugOverlayView != null) {
+            windowManager.removeView(debugOverlayView)
+            debugOverlayView = null
+        }
     }
 
     private fun startBotLoop() {
+        val cap = captureManager
+        if (cap == null) {
+            Toast.makeText(this, "请先从主页授权录屏权限", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (AutoActionService.instance == null) {
+            logText.text = "错误: 未开启无障碍服务(点此去开启)"
+            Toast.makeText(this, "请先开启 JCC Tablet Bot 无障碍服务", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        isRunning = true
+        toggleBtn.text = "暂停托管"
+        botEngine.reset()
+
         botJob?.cancel()
         botJob = serviceScope.launch(Dispatchers.Default) {
-            val dm = resources.displayMetrics
-            val w = dm.widthPixels
-            val h = dm.heightPixels
-            // 棋盘中央常见奖励球落点比例
-            val orbPoints = listOf(
-                0.42f to 0.45f,
-                0.58f to 0.45f,
-                0.50f to 0.36f,
-                0.38f to 0.54f,
-                0.62f to 0.54f
-            )
-            var idx = 0
             while (isActive && isRunning) {
-                val (rx, ry) = orbPoints[idx % orbPoints.size]
-                AutoActionService.instance?.tapRatio(rx, ry, w, h)
-                idx++
-                delay(1200)
+                val screen = TabletRoi.getRealScreenSize(windowManager)
+                val opts = BotOptions(
+                    lineup = selectedLineup,
+                    autoLootOrbs = autoLootOrbs,
+                    autoPickAugment = autoPickAugment,
+                    autoBuyShop = autoBuyShop,
+                    autoRollShop = autoRollShop
+                )
+                val report = botEngine.tick(cap, screen.x, screen.y, opts)
+                withContext(Dispatchers.Main) {
+                    val stageTxt = report.stage ?: "--"
+                    val goldTxt = report.gold?.toString() ?: "--"
+                    logText.text = "阶段:$stageTxt 金:$goldTxt\n${report.actionSummary}"
+                    debugOverlayView?.updateOrbs(report.orbs)
+                }
+                delay(report.nextDelayMs)
             }
         }
     }
 
-    override fun onDestroy() {
+    private fun stopBotLoop() {
+        isRunning = false
         botJob?.cancel()
+        botJob = null
+        if (::toggleBtn.isInitialized) {
+            toggleBtn.text = "开始托管"
+        }
+    }
+
+    override fun onDestroy() {
+        stopBotLoop()
+        toggleDebugOverlay(false)
+        captureManager?.stop()
+        captureManager = null
         serviceScope.cancel()
-        if (::panelView.isInitialized) windowManager.removeView(panelView)
+        if (::panelView.isInitialized) {
+            windowManager.removeView(panelView)
+        }
         super.onDestroy()
     }
 }
