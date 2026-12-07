@@ -53,16 +53,20 @@ class FloatingControlService : Service() {
     private var autoBuyShop = true
     private var autoRollShop = false
     private var showDebugOverlay = false
+    private var editRoiMode = false
 
     private lateinit var titleText: TextView
     private lateinit var logText: TextView
     private lateinit var toggleBtn: Button
+    private lateinit var cbDebugBox: CheckBox
+    private lateinit var cbEditBox: CheckBox
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        TabletRoi.load(this)
         buildFloatingPanel()
     }
 
@@ -166,12 +170,39 @@ class FloatingControlService : Service() {
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val cbRoll = makeCheckBox("${selectedLineup.minInterestGold}金D牌", autoRollShop) { autoRollShop = it }
-        val cbDebug = makeCheckBox("调试框", showDebugOverlay) { checked ->
+        cbDebugBox = makeCheckBox("调试框", showDebugOverlay) { checked ->
             showDebugOverlay = checked
-            toggleDebugOverlay(checked)
+            if (!checked && editRoiMode) {
+                editRoiMode = false
+                if (::cbEditBox.isInitialized) cbEditBox.isChecked = false
+            }
+            refreshDebugOverlay()
+        }
+        cbEditBox = makeCheckBox("调框", editRoiMode) { checked ->
+            editRoiMode = checked
+            if (checked && !showDebugOverlay) {
+                showDebugOverlay = true
+                cbDebugBox.isChecked = true
+            }
+            refreshDebugOverlay()
+            if (!checked) {
+                TabletRoi.save(this)
+                Toast.makeText(this, "已保存框位", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val resetRoiBtn = Button(this).apply {
+            text = "重置"
+            textSize = 11f
+            setOnClickListener {
+                TabletRoi.reset(this@FloatingControlService)
+                debugOverlayView?.invalidate()
+                Toast.makeText(this@FloatingControlService, "已恢复默认框位", Toast.LENGTH_SHORT).show()
+            }
         }
         row2.addView(cbRoll)
-        row2.addView(cbDebug)
+        row2.addView(cbDebugBox)
+        row2.addView(cbEditBox)
+        row2.addView(resetRoiBtn)
 
         val switchBtn = Button(this).apply {
             text = "切换S19阵容"
@@ -277,25 +308,46 @@ class FloatingControlService : Service() {
         }
     }
 
-    private fun toggleDebugOverlay(enable: Boolean) {
-        if (enable && debugOverlayView == null) {
-            val view = DebugOverlayView(this)
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
-            )
-            windowManager.addView(view, lp)
-            debugOverlayView = view
-        } else if (!enable && debugOverlayView != null) {
+    private fun refreshDebugOverlay() {
+        if (showDebugOverlay) {
+            if (debugOverlayView == null) {
+                val view = DebugOverlayView(this).apply {
+                    editMode = editRoiMode
+                    onRoiChanged = { TabletRoi.save(this@FloatingControlService) }
+                }
+                val flags = buildOverlayFlags(editRoiMode)
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    flags,
+                    PixelFormat.TRANSLUCENT
+                )
+                windowManager.addView(view, lp)
+                debugOverlayView = view
+            } else {
+                val view = debugOverlayView!!
+                view.editMode = editRoiMode
+                val lp = view.layoutParams as WindowManager.LayoutParams
+                lp.flags = buildOverlayFlags(editRoiMode)
+                windowManager.updateViewLayout(view, lp)
+            }
+            // 确保主控悬浮窗始终在调试层上方，方便取消调框或点按钮
+            if (::panelView.isInitialized && panelView.isAttachedToWindow) {
+                windowManager.removeView(panelView)
+                windowManager.addView(panelView, panelParams)
+            }
+        } else if (debugOverlayView != null) {
             windowManager.removeView(debugOverlayView)
             debugOverlayView = null
         }
+    }
+
+    private fun buildOverlayFlags(editable: Boolean): Int {
+        val base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        return if (editable) base else base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
     }
 
     private fun startBotLoop() {
@@ -348,7 +400,9 @@ class FloatingControlService : Service() {
 
     override fun onDestroy() {
         stopBotLoop()
-        toggleDebugOverlay(false)
+        showDebugOverlay = false
+        editRoiMode = false
+        refreshDebugOverlay()
         captureManager?.stop()
         captureManager = null
         serviceScope.cancel()

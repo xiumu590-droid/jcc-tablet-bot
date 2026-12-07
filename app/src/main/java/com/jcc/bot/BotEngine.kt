@@ -171,13 +171,13 @@ class BotEngine {
 
         // 若三张卡均不理想且尚未尝试刷新，先点一次最差卡下方的刷新按钮
         if (bestScore < 60 && !rerolledThisAugment) {
-            val rerollPt = TabletRoi.AUGMENT_REROLL_BUTTONS[worstIdx]
+            val rerollPt = TabletRoi.augmentRerollButton(worstIdx)
             AutoActionService.instance?.tapRatio(rerollPt.x, rerollPt.y, realW, realH)
             rerolledThisAugment = true
             return TickReport(null, null, "海克斯分低(${bestScore})，已刷新第${worstIdx + 1}张", emptyList(), 900L)
         }
 
-        val pickPt = TabletRoi.AUGMENT_CARD_CENTERS[bestIdx]
+        val pickPt = TabletRoi.augmentCardCenter(bestIdx)
         AutoActionService.instance?.tapRatio(pickPt.x, pickPt.y, realW, realH)
         augmentCooldownUntil = System.currentTimeMillis() + 3000L
         rerolledThisAugment = false
@@ -246,7 +246,7 @@ class BotEngine {
                     options.lineup.heroAliases
                 )
                 if (matched != null) {
-                    val pt = TabletRoi.SHOP_CARD_CENTERS[i]
+                    val pt = TabletRoi.shopCardCenter(i)
                     AutoActionService.instance?.tapRatio(pt.x, pt.y, realW, realH)
                     slotCooldownUntil[i] = System.currentTimeMillis() + 700L
                     boughtHeroes.add(matched)
@@ -260,7 +260,7 @@ class BotEngine {
         }
 
         if (options.autoRollShop && gold != null && gold >= options.lineup.minInterestGold + 2 && now >= rollCooldownUntil) {
-            val pt = TabletRoi.SHOP_REFRESH_ANCHOR
+            val pt = TabletRoi.shopRefreshAnchor()
             AutoActionService.instance?.tapRatio(pt.x, pt.y, realW, realH)
             rollCooldownUntil = System.currentTimeMillis() + 700L
             return ShopOutcome(true, gold, "金币$gold >= ${options.lineup.minInterestGold}+2，D牌")
